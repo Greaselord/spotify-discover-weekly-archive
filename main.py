@@ -1,77 +1,67 @@
+import os
+from datetime import datetime
+
 import requests
 from bs4 import BeautifulSoup
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
-import base64
 from dotenv import load_dotenv
-import os
-from datetime import datetime
 
 load_dotenv()
 
-CLIENT_ID= os.getenv('client_id')
-CLIENT_ID_SECRET = os.getenv('client_secret')
-DISCOVER_WEEKLY_URL = os.getenv('discover_weekly_url')
-ARCHIVE_WEEKLY_ID = os.getenv('archive_weekly_id')
-REFRESH_ACCESS_TOKEN = os.getenv('refresh_access_token')
+CLIENT_ID = os.getenv("client_id")
+CLIENT_SECRET = os.getenv("client_secret")
+REDIRECT_URI = os.getenv("redirect_uri")
+DISCOVER_WEEKLY_URL = os.getenv("discover_weekly_url")
 
-def getDiscoverWeeklyTracks():
 
-    URL = f'{DISCOVER_WEEKLY_URL}'
+def get_discover_weekly_tracks():
+    response = requests.get(DISCOVER_WEEKLY_URL)
+    response.raise_for_status()
 
-    results = requests.get(URL)    
-    soup= BeautifulSoup(results.text, "html.parser")    
+    soup = BeautifulSoup(response.text, "html.parser")
+    tracks = []
 
-    DiscoverWeeklyTracks = []
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if href.startswith("/track/"):
+            track_id = href.split("/track/")[1].split("?")[0]
+            uri = f"spotify:track:{track_id}"
+            if uri not in tracks:
+                tracks.append(uri)
 
-    a_links = soup.find_all('a')
+    print(f"No of tracks found: {len(tracks)}")
+    return tracks
 
-    print('No of links present: ', len(a_links))
 
-    for x in a_links:
-        if x['href'].startswith('/track'):
-            uri = 'spotify:track:' + str(x['href'][7:])
-            DiscoverWeeklyTracks.append(uri)
+def get_spotify_client():
+    scope = "playlist-read-private playlist-modify-private"
+    auth_manager = SpotifyOAuth(
+        client_id=CLIENT_ID,
+        client_secret=CLIENT_SECRET,
+        redirect_uri=REDIRECT_URI,
+        scope=scope,
+        cache_path=".cache"
+    )
+    return spotipy.Spotify(auth_manager=auth_manager)
 
-    return DiscoverWeeklyTracks
-
-def get_user_id(sp):
-    return sp.me()["id"]
-
-def refresh_access_token(refresh_token):
-    
-    payload = {
-        'grant_type': 'refresh_token',
-        'refresh_token': refresh_token,
-    }
-    auth_header = {'Authorization': 'Basic ' + base64.b64encode((f'{CLIENT_ID}' + ':' + f'{CLIENT_ID_SECRET}').encode()).decode()}
-    response = requests.post('https://accounts.spotify.com/api/token', data=payload, headers=auth_header)
-    return response.json().get('access_token')
-
-def add_tracks_to_playlist(sp, user_info, playlist_id, track_uris):
-
-    sp.user_playlist_add_tracks(user=user_info, playlist_id=playlist_id, tracks=track_uris, position=0)
 
 def main():
-
     print("Script started")
 
-    DiscoverWeeklyTracks = getDiscoverWeeklyTracks()
+    tracks = get_discover_weekly_tracks()
+    if not tracks:
+        raise RuntimeError("No tracks were scraped from Discover Weekly.")
 
-    new_access_token = refresh_access_token(f'{REFRESH_ACCESS_TOKEN}')
+    sp = get_spotify_client()
+    user_id = sp.current_user()["id"]
 
-    sp = spotipy.Spotify(auth=new_access_token)
+    now = datetime.now()
+    month_year = now.strftime("%B %Y")
+    year = now.strftime("%Y")
 
-    user_info = get_user_id(sp)
-
-    current_date = datetime.now()
-    month_year = current_date.strftime("%B %Y")  
-    year = current_date.strftime("%Y")
-    monthly_playlist_name = f"Discover Weekly Archive {month_year}"
-    yearly_playlist_name = f"Discover Weekly Archive {year}"
-
-    monthly_playlist_exists = False
-    monthly_playlist_id = None
+    monthly_name = f"Discover Weekly Archive {month_year}"
+    yearly_name = f"Discover Weekly Archive {year}"
 
     playlists = []
     offset = 0
@@ -81,56 +71,39 @@ def main():
             break
         playlists.extend(batch)
         offset += 50
-    
-    ## Check if monthly playlist exists
-    for playlist in playlists:
-        if playlist["name"] == monthly_playlist_name:
-            monthly_playlist_id = playlist["id"]
-            monthly_playlist_exists = True
-            break
 
-    if not monthly_playlist_exists:
-        new_playlist = sp.user_playlist_create(
-            user=user_info,
-            name=monthly_playlist_name,
-            public=True,
-            description=f"Auto-generated archive of Discover Weekly tracks for {month_year}"
+    monthly_id = next((p["id"] for p in playlists if p["name"] == monthly_name), None)
+    if not monthly_id:
+        new_playlist = sp.current_user_playlist_create(
+            name=monthly_name,
+            public=False,
+            description=f"Auto-generated archive of Discover Weekly tracks for {month_year}",
         )
-        monthly_playlist_id = new_playlist["id"]
-        print(f"Created new playlist: {monthly_playlist_name}")
+        monthly_id = new_playlist["id"]
+        print(f"Created new playlist: {monthly_name}")
     else:
-        print(f"Playlist already exists: {monthly_playlist_name}")
+        print(f"Playlist already exists: {monthly_name}")
 
-    
-    yearly_playlist_exists = False
-    yearly_playlist_id = None
-    
-    ## Check if the yearly playlist exists
-    for playlist in playlists:
-        if playlist["name"] == yearly_playlist_name:
-            yearly_playlist_id = playlist["id"]
-            yearly_playlist_exists = True
-            break
-
-    if not yearly_playlist_exists:
-        new_playlist = sp.user_playlist_create(
-            user=user_info,
-            name=yearly_playlist_name,
-            public=True,
-            description=f"Auto-generated archive of Discover Weekly tracks for {year}"
+    yearly_id = next((p["id"] for p in playlists if p["name"] == yearly_name), None)
+    if not yearly_id:
+        new_playlist = sp.current_user_playlist_create(
+            name=yearly_name,
+            public=False,
+            description=f"Auto-generated archive of Discover Weekly tracks for {year}",
         )
-        yearly_playlist_id = new_playlist["id"]
-        print(f"Created new playlist: {yearly_playlist_name}")
+        yearly_id = new_playlist["id"]
+        print(f"Created new playlist: {yearly_name}")
     else:
-        print(f"Playlist already exists: {yearly_playlist_name}")
+        print(f"Playlist already exists: {yearly_name}")
 
-    add_tracks_to_playlist(sp, user_info, monthly_playlist_id, DiscoverWeeklyTracks)
-    print(f"Added {len(DiscoverWeeklyTracks)} tracks to playlist: {monthly_playlist_name}")     
+    sp.playlist_add_items(playlist_id=monthly_id, items=tracks)
+    print(f"Added {len(tracks)} tracks to playlist: {monthly_name}")
 
-    add_tracks_to_playlist(sp, user_info, yearly_playlist_id, DiscoverWeeklyTracks)
-    print(f"Added {len(DiscoverWeeklyTracks)} tracks to playlist: {yearly_playlist_name}")
+    sp.playlist_add_items(playlist_id=yearly_id, items=tracks)
+    print(f"Added {len(tracks)} tracks to playlist: {yearly_name}")
 
-    print('Script Executed Successfully')
+    print("Script executed successfully!")
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
