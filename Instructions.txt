@@ -1,0 +1,3 @@
+cd C:\Scripts\Projects\Spotify-Discover-Weekly-Archive
+.\venv\Scripts\activate
+python main.py
