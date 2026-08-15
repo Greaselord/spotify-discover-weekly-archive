@@ -1,95 +1,67 @@
-# Introduction
+# Spotify Discover Weekly Archive
 
-This project automates the process of archiving tracks from Spotify's Discover Weekly playlist into a specified archive playlist. It uses Python with the spotipy library for interacting with the Spotify API and BeautifulSoup for web scraping, as the API endpoint for accessing Spotify-owned playlists like Discover Weekly is deprecated.
+Automatically archives your Spotify **Discover Weekly** playlist into monthly and yearly private playlists — no Spotify Premium required.
 
-## Table of Contents
+The script:
+1. **Scrapes** the Discover Weekly playlist page (public web page, no auth needed)
+2. **Authenticates** using a saved browser session (Playwright)
+3. **Archives** the week's tracks into `Discover Weekly Archive <Month Year>` and `Discover Weekly Archive <Year>` playlists, creating them on the fly
 
-1. [Prerequisites](#prerequisites)
-2. [Setup](#setup)
-3. [Environment Variables](#environment-variables)
-4. [GitHub Actions](#github-actions)
-5. [Troubleshooting](#troubleshooting)
-6. [Why Web Scraping?](#why-web-scraping)
+It works on free accounts by driving the Spotify web player's own internal APIs — no Spotify Developer app needed.
 
-## Prerequisites
+## How it works
 
-- **Spotify Account**: You need a Spotify account.
-- **Spotify Developer Account**: Create a Spotify Developer account for a client ID and client secret.
-- **GitHub Account**: You need a GitHub account for hosting and using GitHub Actions.
+| Step | Method |
+|---|---|
+| Get this week's tracks | BeautifulSoup scrape of the Discover Weekly page |
+| Authentication | Playwright headless Chromium + saved browser session (cookies) |
+| List playlists | Web player GraphQL (`libraryV3`) |
+| Create playlist | Web player internal API (`spclient.wg.spotify.com`) |
+| Add tracks | Web player GraphQL (`addToPlaylist`) |
 
-## Setup
+## Setup (local)
 
-### Step 1: Create a Spotify Developer App
+1. **Install dependencies**
+   ```
+   pip install -r requirements.txt
+   playwright install chromium
+   ```
 
-1. Go to the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard/).
-2. Create an app and note down the **Client ID** and **Client Secret**.
+2. **Capture your Spotify session** (one-time)
+   ```
+   python export_auth.py
+   ```
+   A browser opens — log in to Spotify. The script auto-detects the login and saves the session to `auth_state.json` (gitignored).
 
-### Step 2: Create a Spotify Playlist
+3. **Run the archive**
+   ```
+   python main.py
+   ```
 
-1. Open Spotify and create a new playlist.
-2. Note down the **Playlist ID** from the playlist URL.
+## Setup (GitHub Actions)
 
+1. Encode your auth state:
+   ```
+   certutil -encode auth_state.json temp.b64 && type temp.b64
+   ```
+2. Add it to GitHub → **Settings → Secrets and variables → Actions** as `AUTH_STATE`
+3. Push — the `archive-discover-weekly.yml` workflow runs **every Monday at 8:00 AM UTC** (right after Discover Weekly refreshes), with a manual trigger available in the Actions tab.
 
+> **Note:** The session cookies last ~1 year. When the workflow starts failing with "Could not capture a web-player token", re-run `export_auth.py` and update the `AUTH_STATE` secret.
 
-### Step 3: Obtain a Refresh Token
+## How the pieces were reverse-engineered
 
-1. Run `refresh_token.py` to get a refresh token.
-2. Authenticate via a web browser.
-3. The script will print the refresh token.
+Spotify's public Web API requires a Premium-owned developer app (2026 change), so this project uses the endpoints the web player itself calls:
 
-### Step 4: Create a `.env` File
+- `POST api-partner.spotify.com/pathfinder/v2/query` — GraphQL with persisted-query hashes (captured from the web player UI)
+- `POST spclient.wg.spotify.com/playlist/v2/playlist` — create playlist
+- `POST spclient.wg.spotify.com/playlist/v2/user/{username}/rootlist/changes` — add playlist to library
 
-Create a `.env` file with:
-
-    client_id=YOUR_CLIENT_ID
-    client_secret=YOUR_CLIENT_SECRET
-    refresh_access_token=YOUR_REFRESH_TOKEN
-    archive_weekly_id=YOUR_ARCHIVE_PLAYLIST_ID
-    discover_weekly_url=YOUR_DISCOVER_WEEKLY_URL
-
-Replace `YOUR_CLIENT_ID`, `YOUR_CLIENT_SECRET`, `YOUR_REFRESH_TOKEN`,  `YOUR_ARCHIVE_PLAYLIST_ID`, and `YOUR_DISCOVER_WEEKLY_URL` with your actual values.
-
-### Step 5: Create a `requirements.txt` File
-
-Create a `requirements.txt` file with:
-
-    beautifulsoup4==4.9.3
-    python-dotenv==1.0.1
-    Requests==2.32.3
-    spotipy==2.23.0
-
-
-## Environment Variables
-
-For GitHub Actions, store environment variables as secrets:
-
-1. Go to your GitHub repository settings.
-2. Navigate to **Actions** > **Secrets**.
-3. Add secrets:
-   - `CLIENT_ID`
-   - `CLIENT_SECRET`
-   - `REFRESH_ACCESS_TOKEN`
-   - `ARCHIVE_PLAYLIST_ID`
-   - `DISCOVER_WEEKLY_URL`
-
-## GitHub Actions
-
-- The `actions.yml` file runs automatically every Tuesday at noon using GitHub Actions. Ensure your repository has the necessary permissions and secrets.
-
-- You can also trigger it manually from the GitHub Actions UI.
-
+The persisted-query hashes are constants in `main.py` and may need updating if Spotify ships a new web player version. To refresh them, drive the UI (Create → Playlist, add a track via the playlist page's search box) while capturing requests with a route interceptor.
 
 ## Troubleshooting
 
-- Ensure all dependencies are correctly installed.
-- Verify that your .env file and GitHub secrets are correctly configured.
-- Check the Spotify API documentation for any changes to authentication or API endpoints.
-
-## Why Web Scraping? 
-
-The Spotify API no longer supports accessing tracks from Spotify-owned playlists like Discover Weekly directly. As noted in the [Spotify Developer Blog](https://developer.spotify.com/blog/2024-11-27-changes-to-the-web-api), these endpoints are deprecated. Therefore, we use web scraping with BeautifulSoup to extract track links from the Discover Weekly webpage.
-
----
-
-This project automates archiving your Discover Weekly to your Spotify playlist. Feel free to modify it as needed.
-
+- **"Could not capture a web-player token"** — session expired; re-run `export_auth.py`
+- **No tracks scraped** — Spotify may have changed the Discover Weekly page markup; check `main.py`'s `get_discover_weekly_tracks()`
+- **GraphQL errors** — Spotify may have rotated the persisted-query hashes; re-capture them from the web player UI
+- **Test playlists left behind** — deleting playlists via these internal APIs is not implemented; clean up from the Spotify UI

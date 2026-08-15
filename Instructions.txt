@@ -1,3 +1,6 @@
 cd C:\Scripts\Projects\Spotify-Discover-Weekly-Archive
 .\venv\Scripts\activate
 python main.py
+
+# First-time setup (capture Spotify session):
+python export_auth.py

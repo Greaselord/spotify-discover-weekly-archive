@@ -1,5 +1,7 @@
 .env
 .cache
 .venv/
+venv/
 __pycache__/
 *.pyc
+auth_state.json
