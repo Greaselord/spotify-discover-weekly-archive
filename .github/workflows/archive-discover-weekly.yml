@@ -1,8 +1,8 @@
-name: Archive Discover Weekly
+name: Archive Weekly Playlists
 
 on:
   schedule:
-    - cron: '0 8 * * 1'  # Every Monday 8AM UTC
+    - cron: '23 7 * * *'  # Daily 7:23 AM UTC — idempotent, catches every refresh day
   workflow_dispatch:  # Manual trigger
 
 jobs:
@@ -10,12 +10,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    
+
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
         python-version: '3.11'
-    
+
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
@@ -24,6 +24,5 @@ jobs:
 
     - name: Run archive script
       env:
-        discover_weekly_url: https://open.spotify.com/playlist/37i9dQZEVXcFWVCk1lOSkW
         AUTH_STATE: ${{ secrets.AUTH_STATE }}
       run: python main.py

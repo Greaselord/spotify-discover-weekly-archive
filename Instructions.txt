@@ -4,3 +4,5 @@ python main.py
 
 # First-time setup (capture Spotify session):
 python export_auth.py
+
+# Add/remove playlists: edit playlists.json

@@ -1,11 +1,13 @@
 """
-Archive Spotify's Discover Weekly playlist into monthly & yearly playlists.
+Archive Spotify playlists that refresh weekly (Discover Weekly, Release
+Radar, ...) into monthly and yearly playlists.
 
 Works for free-tier accounts by driving the Spotify web player:
-  1. Scrapes the Discover Weekly page for track URIs (no auth needed).
-  2. Opens a headless browser with a saved session (auth_state.json).
-  3. Uses the web player's internal APIs (GraphQL pathfinder + spclient)
-     to find/create playlists and add tracks.
+  1. Opens a headless browser with a saved session (auth_state.json).
+  2. Uses the web player's internal APIs (GraphQL pathfinder + spclient)
+     to fetch playlist contents, find/create archives and add tracks.
+
+Configuration: edit playlists.json to add or remove source playlists.
 
 One-time setup: run export_auth.py to capture auth_state.json.
 """
@@ -13,17 +15,9 @@ One-time setup: run export_auth.py to capture auth_state.json.
 import os
 import re
 import json
-import time
 from datetime import datetime
 
-import requests
-from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
-from dotenv import load_dotenv
-
-load_dotenv()
-
-DISCOVER_WEEKLY_URL = os.getenv("discover_weekly_url")
 
 PATHFINDER = "https://api-partner.spotify.com/pathfinder/v2/query"
 SPCLIENT = "https://spclient.wg.spotify.com"
@@ -32,34 +26,8 @@ SPCLIENT = "https://spclient.wg.spotify.com"
 HASH_PROFILE_ATTRIBUTES = "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0"
 HASH_LIBRARY_V3 = "390c78e5b951029bad359785e69b07b536a509c581cbcd0aded5e5067f187455"
 HASH_ADD_TO_PLAYLIST = "47b2a1234b17748d332dd0431534f22450e9ecbb3d5ddcdacbd83368636a0990"
+HASH_FETCH_PLAYLIST_CONTENTS = "86dde7b9d9356e2369414647cf6950cfed96e778e129cfdfc99aea6c1613b3b0"
 
-
-# ---------------------------------------------------------------------------
-# Step 1 — scrape Discover Weekly tracks (no auth required)
-# ---------------------------------------------------------------------------
-
-def get_discover_weekly_tracks():
-    response = requests.get(DISCOVER_WEEKLY_URL)
-    response.raise_for_status()
-
-    soup = BeautifulSoup(response.text, "html.parser")
-    tracks = []
-
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if href.startswith("/track/"):
-            track_id = href.split("/track/")[1].split("?")[0]
-            uri = f"spotify:track:{track_id}"
-            if uri not in tracks:
-                tracks.append(uri)
-
-    print(f"No of tracks found: {len(tracks)}")
-    return tracks
-
-
-# ---------------------------------------------------------------------------
-# Step 2 — browser session + web player API calls
-# ---------------------------------------------------------------------------
 
 class WebPlayerClient:
     """Wraps Playwright + the web player's internal APIs."""
@@ -90,7 +58,7 @@ class WebPlayerClient:
         )
         self._page = self._context.new_page()
 
-        # Capture the bearer token from the page's own requests.
+        # Captured from the page's own requests.
         self._token = None
         self._username = None
 
@@ -222,7 +190,7 @@ class WebPlayerClient:
         return self._username
 
     def list_playlists(self):
-        """Return {name: uri} for the user's library via libraryV3."""
+        """Return {name: uri} for the user's playlists via libraryV3."""
         out = {}
         offset = 0
         while True:
@@ -256,6 +224,33 @@ class WebPlayerClient:
             offset += 50
         return out
 
+    def fetch_playlist_tracks(self, uri):
+        """Return all track URIs in a playlist via fetchPlaylistContents."""
+        tracks = []
+        offset = 0
+        while True:
+            data = self._graphql(
+                "fetchPlaylistContents",
+                HASH_FETCH_PLAYLIST_CONTENTS,
+                {
+                    "uri": uri,
+                    "offset": offset,
+                    "limit": 50,
+                    "includeEpisodeContentRatingsV2": True,
+                },
+            )
+            found = self._find_track_uris(data)
+            if not found:
+                break
+            tracks.extend(found)
+            if len(found) < 50:
+                break
+            offset += 50
+
+        # Deduplicate, preserving order.
+        seen = set()
+        return [t for t in tracks if not (t in seen or seen.add(t))]
+
     def create_playlist(self, name):
         """Create a playlist, add it to the rootlist, return its URI."""
         # 1 — create with the desired name
@@ -271,8 +266,7 @@ class WebPlayerClient:
                 }]
             },
         )
-        # The response contains the new playlist URI (observed shape:
-        # {"playlist": {"uri": "spotify:playlist:..."}} — search for it).
+        # The response carries the new playlist URI in a protobuf-ish body.
         uri = self._find_uri(resp)
 
         # 2 — add to the user's rootlist so it shows in the library
@@ -336,54 +330,78 @@ class WebPlayerClient:
             f"Could not find playlist URI in create response: {data}"
         )
 
+    @staticmethod
+    def _find_track_uris(data):
+        """Recursively collect spotify:track: URIs from a response."""
+        results = []
+        if isinstance(data, str):
+            for match in re.finditer(r"spotify:track:[A-Za-z0-9]+", data):
+                uri = match.group(0)
+                if uri not in results:
+                    results.append(uri)
+        elif isinstance(data, dict):
+            for value in data.values():
+                results.extend(WebPlayerClient._find_track_uris(value))
+        elif isinstance(data, list):
+            for item in data:
+                results.extend(WebPlayerClient._find_track_uris(item))
+        return results
+
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
+def load_config():
+    with open("playlists.json") as f:
+        config = json.load(f)
+    return config["playlists"]
+
+
 def main():
     print("Script started")
 
-    # 1 — scrape
-    tracks = get_discover_weekly_tracks()
-    if not tracks:
-        raise RuntimeError("No tracks were scraped from Discover Weekly.")
+    entries = load_config()
+    print(f"Playlists to archive: {len(entries)}")
 
-    # 2 — browser session
     client = WebPlayerClient().start()
     try:
-        # 3 — ensure archive playlists exist
         now = datetime.now()
         month_year = now.strftime("%B %Y")
         year = now.strftime("%Y")
 
-        monthly_name = f"Discover Weekly Archive {month_year}"
-        yearly_name = f"Discover Weekly Archive {year}"
+        existing = client.list_playlists()
 
-        playlists = client.list_playlists()
+        for entry in entries:
+            name = entry["name"]
+            source_uri = entry["uri"]
+            print(f"\n=== {name} ===")
 
-        monthly_uri = playlists.get(monthly_name)
-        if monthly_uri:
-            print(f"Playlist already exists: {monthly_name}")
-        else:
-            monthly_uri = client.create_playlist(monthly_name)
-            print(f"Created new playlist: {monthly_name}")
+            tracks = client.fetch_playlist_tracks(source_uri)
+            print(f"  Source tracks: {len(tracks)}")
+            if not tracks:
+                print("  [warning: no tracks found — skipping]")
+                continue
 
-        yearly_uri = playlists.get(yearly_name)
-        if yearly_uri:
-            print(f"Playlist already exists: {yearly_name}")
-        else:
-            yearly_uri = client.create_playlist(yearly_name)
-            print(f"Created new playlist: {yearly_name}")
+            for period in (month_year, year):
+                archive_name = f"{name} Archive {period}"
+                archive_uri = existing.get(archive_name)
+                if archive_uri:
+                    print(f"  Playlist already exists: {archive_name}")
+                else:
+                    archive_uri = client.create_playlist(archive_name)
+                    existing[archive_name] = archive_uri
+                    print(f"  Created new playlist: {archive_name}")
 
-        # 4 — add tracks to both
-        client.add_tracks(monthly_uri, tracks)
-        print(f"Added {len(tracks)} tracks to playlist: {monthly_name}")
+                current = set(client.fetch_playlist_tracks(archive_uri))
+                missing = [t for t in tracks if t not in current]
+                if missing:
+                    client.add_tracks(archive_uri, missing)
+                    print(f"  Added {len(missing)} tracks to: {archive_name}")
+                else:
+                    print(f"  No new tracks for: {archive_name}")
 
-        client.add_tracks(yearly_uri, tracks)
-        print(f"Added {len(tracks)} tracks to playlist: {yearly_name}")
-
-        print("Script executed successfully!")
+        print("\nScript executed successfully!")
     finally:
         client.close()
 
